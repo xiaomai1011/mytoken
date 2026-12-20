@@ -617,6 +617,7 @@ func TestHeadlessEnv(t *testing.T) {
 	t.Setenv("SSH_CONNECTION", "")
 	t.Setenv("CI", "")
 	t.Setenv("TERM", "")
+	t.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "")
 
 	envValues := func(env []string) map[string]string {
 		out := map[string]string{}
@@ -629,16 +630,360 @@ func TestHeadlessEnv(t *testing.T) {
 	}
 	head := envValues(headlessEnv())
 	for key, want := range map[string]string{
-		"NO_BROWSER": "1", "BROWSER": "false", "SSH_CONNECTION": "1", "CI": "1", "TERM": "dumb",
+		"NO_BROWSER": "1", "BROWSER": "false", "CI": "1", "TERM": "dumb",
+		"AGY_CLI_DISABLE_AUTO_UPDATE": "true",
 	} {
 		if head[key] != want {
 			t.Errorf("headless env %s = %q, want %q", key, head[key], want)
 		}
 	}
+	if head["SSH_CONNECTION"] != "" {
+		t.Errorf("headless env SSH_CONNECTION = %q, want unset", head["SSH_CONNECTION"])
+	}
 	inter := envValues(interactiveEnv())
-	for _, key := range []string{"NO_BROWSER", "SSH_CONNECTION"} {
+	for _, key := range []string{"NO_BROWSER", "SSH_CONNECTION", "AGY_CLI_DISABLE_AUTO_UPDATE"} {
 		if inter[key] != "" {
 			t.Errorf("interactive env %s = %q, want unset", key, inter[key])
 		}
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func envMap(env []string) map[string]string {
+	out := map[string]string{}
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func TestResolveBinaryT3ActiveRelease(t *testing.T) {
+	home := t.TempDir()
+	base := filepath.Join(home, ".t3", "tools", "antigravity-acp", "win32-x64")
+	writeFile(t, filepath.Join(base, "versions", "rel-old", "agy-test.exe"), "old")
+	writeFile(t, filepath.Join(base, "versions", "rel-new", "agy-test.exe"), "new")
+	writeFile(t, filepath.Join(base, "active.json"), `{"releaseId":"rel-old"}`)
+	p := New(Options{
+		Home:     home,
+		Binary:   "agy-test",
+		GOOS:     "windows",
+		GOARCH:   "amd64",
+		Getenv:   func(string) string { return "" },
+		LookPath: func(string) (string, error) { return "", errors.New("not on PATH") },
+	})
+	path, ok := p.resolveBinary()
+	if !ok || path != filepath.Join(base, "versions", "rel-old", "agy-test.exe") {
+		t.Fatalf("resolveBinary = %q, %v", path, ok)
+	}
+}
+
+func TestResolveBinaryT3FallbackNewest(t *testing.T) {
+	home := t.TempDir()
+	base := filepath.Join(home, ".t3", "tools", "antigravity-acp", "darwin-arm64")
+	writeFile(t, filepath.Join(base, "versions", "release-1", "agy-test"), "old")
+	writeFile(t, filepath.Join(base, "versions", "release-2", "agy-test"), "new")
+	p := New(Options{
+		Home:     home,
+		Binary:   "agy-test",
+		GOOS:     "darwin",
+		GOARCH:   "arm64",
+		Getenv:   func(string) string { return "" },
+		LookPath: func(string) (string, error) { return "", errors.New("not on PATH") },
+	})
+	path, ok := p.resolveBinary()
+	if !ok || path != filepath.Join(base, "versions", "release-2", "agy-test") {
+		t.Fatalf("resolveBinary = %q, %v", path, ok)
+	}
+}
+
+func TestResolveBinaryLodyHighestVersion(t *testing.T) {
+	home := t.TempDir()
+	base := filepath.Join(home, ".lody", "agent-binaries", "antigravity")
+	writeFile(t, filepath.Join(base, "1.5.29", "darwin-arm64", "agy-test"), "old")
+	writeFile(t, filepath.Join(base, "1.5.32", "darwin-arm64", "agy-test"), "new")
+	p := New(Options{
+		Home:     home,
+		Binary:   "agy-test",
+		GOOS:     "darwin",
+		GOARCH:   "arm64",
+		Getenv:   func(string) string { return "" },
+		LookPath: func(string) (string, error) { return "", errors.New("not on PATH") },
+	})
+	path, ok := p.resolveBinary()
+	if !ok || path != filepath.Join(base, "1.5.32", "darwin-arm64", "agy-test") {
+		t.Fatalf("resolveBinary = %q, %v", path, ok)
+	}
+}
+
+func TestResolveBinaryPrefersLodyOverT3(t *testing.T) {
+	home := t.TempDir()
+	lodyBase := filepath.Join(home, ".lody", "agent-binaries", "antigravity")
+	lodyPath := filepath.Join(lodyBase, "1.5.32", "win32-x64", "agy-test.exe")
+	writeFile(t, lodyPath, "lody")
+	t3Base := filepath.Join(home, ".t3", "tools", "antigravity-acp", "win32-x64")
+	t3Path := filepath.Join(t3Base, "versions", "rel-new", "agy-test.exe")
+	writeFile(t, t3Path, "t3")
+	p := New(Options{
+		Home:     home,
+		Binary:   "agy-test",
+		GOOS:     "windows",
+		GOARCH:   "amd64",
+		Getenv:   func(string) string { return "" },
+		LookPath: func(string) (string, error) { return "", errors.New("not on PATH") },
+	})
+	path, ok := p.resolveBinary()
+	if !ok || path != lodyPath {
+		t.Fatalf("resolveBinary = %q, %v, want Lody %q", path, ok, lodyPath)
+	}
+	if err := os.RemoveAll(lodyBase); err != nil {
+		t.Fatal(err)
+	}
+	path, ok = p.resolveBinary()
+	if !ok || path != t3Path {
+		t.Fatalf("resolveBinary fallback = %q, %v, want T3 %q", path, ok, t3Path)
+	}
+}
+
+func TestEnvIsolationAndProfileHome(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+	t.Setenv("ANTIGRAVITY_TOKEN", "secret")
+	t.Setenv("ANTIGRAVITY_HOME", "/wrong")
+	t.Setenv("APPDATA", "/keep/appdata")
+	profileHome := t.TempDir()
+
+	for name, env := range map[string][]string{
+		"headless":    headlessEnvFor(profileHome),
+		"interactive": interactiveEnvFor(profileHome),
+	} {
+		values := envMap(env)
+		for key := range values {
+			if strings.HasPrefix(strings.ToUpper(key), "ANTIGRAVITY_") {
+				t.Errorf("%s env still has %s", name, key)
+			}
+		}
+		if values["HOME"] != profileHome {
+			t.Errorf("%s HOME = %q, want %q", name, values["HOME"], profileHome)
+		}
+		if values["USERPROFILE"] != profileHome {
+			t.Errorf("%s USERPROFILE = %q, want %q", name, values["USERPROFILE"], profileHome)
+		}
+		if want := filepath.Join(profileHome, ".gemini"); values["GEMINI_CLI_HOME"] != want {
+			t.Errorf("%s GEMINI_CLI_HOME = %q, want %q", name, values["GEMINI_CLI_HOME"], want)
+		}
+		if values["APPDATA"] != "/keep/appdata" {
+			t.Errorf("%s APPDATA = %q, want kept", name, values["APPDATA"])
+		}
+	}
+	values := envMap(headlessEnvFor(""))
+	if _, ok := values["ANTIGRAVITY_TOKEN"]; ok {
+		t.Error("headlessEnvFor empty profile kept ANTIGRAVITY_TOKEN")
+	}
+}
+
+func TestParseLoginStatus(t *testing.T) {
+	tests := map[string]string{
+		"Signed in as user@example.com (Google OAuth).\n": "user@example.com",
+		"Signed in as other@example.com\n":                "other@example.com",
+		"Signed in as dotted@example.com.":                "dotted@example.com",
+		"signed in as lower@example.com":                  "lower@example.com",
+		"Not signed in.\n":                                "",
+		"":                                                "",
+		"garbage\n":                                       "",
+	}
+	for raw, want := range tests {
+		if got := parseLoginStatus([]byte(raw)); got != want {
+			t.Errorf("parseLoginStatus(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestAccountLabelAndProbeOnFetchLogout(t *testing.T) {
+	p := New(Options{Home: t.TempDir(), Label: "T3", Getenv: func(string) string { return "" }})
+	p.setAccount("user@example.com")
+	if got := p.AccountLabel(); got != "T3 · user@example.com" {
+		t.Errorf("AccountLabel = %q", got)
+	}
+	noLabel := New(Options{Home: t.TempDir(), Getenv: func(string) string { return "" }})
+	noLabel.setAccount("only@example.com")
+	if got := noLabel.AccountLabel(); got != "only@example.com" {
+		t.Errorf("AccountLabel no label = %q", got)
+	}
+	labelOnly := New(Options{Home: t.TempDir(), Label: "T3", Getenv: func(string) string { return "" }})
+	if got := labelOnly.AccountLabel(); got != "T3" {
+		t.Errorf("AccountLabel label only = %q", got)
+	}
+	empty := New(Options{Home: t.TempDir(), Getenv: func(string) string { return "" }})
+	if got := empty.AccountLabel(); got != "" {
+		t.Errorf("AccountLabel empty = %q", got)
+	}
+
+	now := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	var calls [][]string
+	probed := New(Options{
+		Home:         t.TempDir(),
+		Label:        "T3",
+		Now:          func() time.Time { return now },
+		ProbeAccount: true,
+		Getenv:       func(string) string { return "" },
+		LookPath:     func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+			calls = append(calls, append([]string(nil), args...))
+			if len(args) >= 2 && args[0] == "login" && args[1] == "--status" {
+				return []byte("Signed in as user@example.com (Google OAuth).\n"), nil, nil
+			}
+			if len(args) == 1 && args[0] == "logout" {
+				return nil, nil, nil
+			}
+			return []byte(usageJSON), nil, nil
+		},
+	})
+	snap, err := probed.Fetch(context.Background())
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if snap.Account != "T3 · user@example.com" {
+		t.Errorf("snap.Account = %q", snap.Account)
+	}
+	if probed.AccountLabel() != "T3 · user@example.com" {
+		t.Errorf("AccountLabel = %q", probed.AccountLabel())
+	}
+	if err := probed.Logout(context.Background()); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	if got := probed.AccountLabel(); got != "T3" {
+		t.Errorf("AccountLabel after logout = %q, want label only", got)
+	}
+	foundProbe := false
+	for _, c := range calls {
+		if len(c) >= 2 && c[0] == "login" && c[1] == "--status" {
+			foundProbe = true
+		}
+	}
+	if !foundProbe {
+		t.Errorf("login --status was not called: %v", calls)
+	}
+}
+
+func TestDiscoverIgnoresT3UsageHome(t *testing.T) {
+	home := t.TempDir()
+	usageHome := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "default", "usage-home")
+	agyDir := filepath.Join(usageHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Multiple T3 instances must not be auto-registered either.
+	otherAgy := filepath.Join(home, ".t3", "dev", "providers", "antigravity", "other", "usage-home", ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(otherAgy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	list := Discover(Options{
+		Home:     home,
+		Getenv:   func(string) string { return "" },
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+	})
+	if len(list) != 1 {
+		t.Fatalf("Discover = %d providers, want 1", len(list))
+	}
+	if list[0].ID() != ProviderID || list[0].DisplayName() != "Antigravity" {
+		t.Errorf("default = %q / %q", list[0].ID(), list[0].DisplayName())
+	}
+
+	// Explicit env opt-in still exposes an isolated T3 usage-home, deduped.
+	raw := strings.Join([]string{usageHome, agyDir, usageHome}, string(os.PathListSeparator))
+	explicit := Discover(Options{
+		Home: home,
+		Getenv: func(key string) string {
+			if key == "MYTOKEN_ANTIGRAVITY_HOMES" {
+				return raw
+			}
+			return ""
+		},
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+	})
+	if len(explicit) != 2 {
+		t.Fatalf("Discover explicit = %d providers, want 2", len(explicit))
+	}
+	got := explicit[1]
+	wantID := "antigravity-" + shortHash(absOrClean(agyDir), 8)
+	if got.ID() != wantID {
+		t.Errorf("explicit id = %q, want %q", got.ID(), wantID)
+	}
+	if got.profileHome != usageHome || got.agyDir != agyDir {
+		t.Errorf("explicit provider = profile %q agy %q", got.profileHome, got.agyDir)
+	}
+}
+
+func TestDiscoverEnvHomesAndDedupe(t *testing.T) {
+	home := t.TempDir()
+	defaultAgy := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(defaultAgy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	custom := filepath.Join(home, "customprofile")
+	customAgy := filepath.Join(custom, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(customAgy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	homes := strings.Join([]string{custom, defaultAgy}, string(os.PathListSeparator))
+	list := Discover(Options{
+		Home: home,
+		Getenv: func(key string) string {
+			if key == "MYTOKEN_ANTIGRAVITY_HOMES" {
+				return homes
+			}
+			return ""
+		},
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+	})
+	if len(list) != 2 {
+		t.Fatalf("Discover = %d providers, want 2 (default + custom)", len(list))
+	}
+	customP := list[1]
+	wantID := "antigravity-" + shortHash(absOrClean(customAgy), 8)
+	if customP.ID() != wantID {
+		t.Errorf("custom id = %q, want %q", customP.ID(), wantID)
+	}
+	if len(customP.ID()) > 20 {
+		t.Errorf("custom id length = %d, want <= 20", len(customP.ID()))
+	}
+	if customP.label != "customprofile" || customP.profileHome != custom || customP.agyDir != customAgy {
+		t.Errorf("custom provider = label %q profile %q agy %q", customP.label, customP.profileHome, customP.agyDir)
+	}
+}
+
+func TestDiscoverEnvHomeAntigravityCLIPath(t *testing.T) {
+	home := t.TempDir()
+	custom := filepath.Join(home, "directprofile")
+	agyDir := filepath.Join(custom, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	list := Discover(Options{
+		Home: home,
+		Getenv: func(key string) string {
+			if key == "MYTOKEN_ANTIGRAVITY_HOMES" {
+				return agyDir
+			}
+			return ""
+		},
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+	})
+	if len(list) != 2 {
+		t.Fatalf("Discover = %d providers, want 2", len(list))
+	}
+	if list[1].profileHome != custom || list[1].agyDir != agyDir || list[1].label != "directprofile" {
+		t.Errorf("direct provider = profile %q agy %q label %q", list[1].profileHome, list[1].agyDir, list[1].label)
 	}
 }

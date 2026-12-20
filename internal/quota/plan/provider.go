@@ -105,6 +105,9 @@ type Snapshot struct {
 	Provider string `json:"provider"`
 	// Plan is the subscription tier when the provider states one.
 	Plan string `json:"plan,omitempty"`
+	// Account is the account's display label or email when the provider can
+	// name it. It never holds credentials.
+	Account string `json:"account,omitempty"`
 	// Windows are the quota windows, in display order.
 	Windows []Window `json:"windows,omitempty"`
 	// Daily is the per-day consumption of the balance window for the last 14

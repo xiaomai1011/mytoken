@@ -294,8 +294,15 @@ func (a *App) quotaCard() {
 						continue
 					}
 					// The string has no placeholder for the provider's name,
-					// so the name is joined to it here.
-					ui.Button(func() string { return tr("quotaSignIn") + " · " + acc.Name }).Disabled(busy != "").OnClick(func() { a.startQuotaLogin(id) })
+					// so the name is joined to it here; with several accounts
+					// of one provider, the account tells them apart.
+					ui.Button(func() string {
+						label := tr("quotaSignIn") + " · " + acc.Name
+						if acc.Account != "" {
+							label += " (" + acc.Account + ")"
+						}
+						return label
+					}).Disabled(busy != "").OnClick(func() { a.startQuotaLogin(id) })
 				}
 			})
 		})
@@ -473,9 +480,14 @@ func extraBalance(w QuotaWindow) {
 }
 
 // quotaKey is a quota account's provider without its region, "trae-cn" → "trae".
+// Extra Antigravity accounts carry their label in the id, "antigravity-T3",
+// and all share the one tool's badge.
 func quotaKey(id string) string {
 	for _, suf := range []string{"-cn", "-global", "-ai"} {
 		id = strings.TrimSuffix(id, suf)
+	}
+	if strings.HasPrefix(id, "antigravity-") {
+		return "antigravity"
 	}
 	return id
 }

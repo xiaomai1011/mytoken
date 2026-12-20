@@ -55,6 +55,7 @@ const (
 	kindSQLite       = "sqlite"
 	fingerprintBytes = 4096
 	busyTimeoutMS    = 5000
+	parserVersion    = 2
 )
 
 // Parser implements harness.Parser for Antigravity.
@@ -65,6 +66,11 @@ type Parser struct {
 	// explicit roots reports those roots instead.
 	prov func() ([]harness.Root, error)
 }
+
+var (
+	_ harness.Versioned      = (*Parser)(nil)
+	_ harness.SourceSessions = (*Parser)(nil)
+)
 
 // New returns a parser for the standard Antigravity locations.
 func New() *Parser { return &Parser{roots: DefaultRoots(), prov: rootProvenance} }
@@ -178,6 +184,33 @@ func (p *Parser) RootProvenance() ([]harness.Root, error) {
 // Harness identifies this parser's logs.
 func (p *Parser) Harness() model.Harness { return model.Antigravity }
 
+// ParserVersion reports the parse generation of this parser.
+func (p *Parser) ParserVersion() int { return parserVersion }
+
+// SourceSessions reports the session id Parse emits for src. A cascade's events
+// all carry the cascade id derived from its file name.
+func (p *Parser) SourceSessions(ctx context.Context, src harness.Source) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if src.Kind != kindSQLite {
+		return nil, nil
+	}
+	if _, err := os.Stat(src.Path); err != nil {
+		return nil, err
+	}
+	id := cascadeIDOf(src.Path)
+	if id == "" {
+		return nil, nil
+	}
+	return []string{id}, nil
+}
+
+// cascadeIDOf derives the session id from a cascade database path.
+func cascadeIDOf(path string) string {
+	return strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+}
+
 // WithRoots implements harness.Rooted. It returns a fresh parser over exactly
 // the given roots; an explicit empty list stays empty instead of falling back
 // to this harness's default roots.
@@ -252,7 +285,7 @@ func (p *Parser) Parse(ctx context.Context, src harness.Source, cur harness.Curs
 	defer db.Close()
 
 	state := decodeState(cur.Extra)
-	cascadeID := strings.TrimSuffix(filepath.Base(src.Path), filepath.Ext(src.Path))
+	cascadeID := cascadeIDOf(src.Path)
 	label := projectLabel(filepath.Dir(src.Path))
 
 	rows, err := loadGenerations(ctx, db, state.Idx)
@@ -340,8 +373,9 @@ func (p *Parser) Parse(ctx context.Context, src harness.Source, cur harness.Curs
 			ev.RequestID = responseID
 		}
 		batch.Events = append(batch.Events, ev)
-		if row.idx > state.Idx {
-			state.Idx = row.idx
+		if state.Idx == nil || row.idx > *state.Idx {
+			v := row.idx
+			state.Idx = &v
 		}
 	}
 
@@ -395,8 +429,16 @@ type generation struct {
 	data []byte
 }
 
-func loadGenerations(ctx context.Context, db *sql.DB, after int64) ([]generation, error) {
-	rows, err := db.QueryContext(ctx, "SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx", after)
+func loadGenerations(ctx context.Context, db *sql.DB, after *int64) ([]generation, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if after == nil {
+		rows, err = db.QueryContext(ctx, "SELECT idx, data FROM gen_metadata ORDER BY idx")
+	} else {
+		rows, err = db.QueryContext(ctx, "SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx", *after)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -783,7 +825,9 @@ func protoTimestamp(f *protoField) time.Time {
 }
 
 type dbState struct {
-	Idx int64 `json:"i,omitempty"`
+	// Idx is the highest generation index that produced an event; nil means no
+	// watermark yet, which is distinct from a watermark of 0 (a 0-indexed row).
+	Idx *int64 `json:"i,omitempty"`
 }
 
 func decodeState(extra string) *dbState {
@@ -799,7 +843,7 @@ func decodeState(extra string) *dbState {
 
 func cursorFor(cur harness.Cursor, sig signature, fp string, state *dbState) harness.Cursor {
 	extra, err := json.Marshal(state)
-	if err != nil || state.Idx == 0 {
+	if err != nil || state.Idx == nil {
 		extra = nil
 	}
 	return harness.Cursor{

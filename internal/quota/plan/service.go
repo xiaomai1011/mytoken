@@ -109,6 +109,7 @@ type Service struct {
 	next      map[string]time.Time
 	history   map[string]*BalanceHistory
 	signedOut map[string]bool
+	disabled  map[string]bool
 	started   bool
 	closed    bool
 
@@ -122,6 +123,14 @@ func SnapshotKey(id string) string { return SnapshotPrefix + id }
 
 // HistoryKey returns the settings key of a provider's credit-balance history.
 func HistoryKey(id string) string { return SnapshotPrefix + id + ".history" }
+
+// EnabledKey returns the settings key that enables or disables a provider.
+// A missing value or any value other than "false" enables it.
+func EnabledKey(id string) string { return SnapshotPrefix + id + ".enabled" }
+
+func isDisabledSetting(v string) bool {
+	return strings.EqualFold(strings.TrimSpace(v), "false")
+}
 
 // BalancePoint is one local day's first and last reading of a credit balance.
 // The first reading is what the balance was at the start of the observed day;
@@ -176,6 +185,7 @@ func NewService(opts Options) (*Service, error) {
 		next:      make(map[string]time.Time, len(opts.Providers)),
 		history:   make(map[string]*BalanceHistory, len(opts.Providers)),
 		signedOut: make(map[string]bool, len(opts.Providers)),
+		disabled:  make(map[string]bool),
 		wake:      make(chan struct{}, 1),
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
@@ -203,8 +213,15 @@ func (s *Service) load() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	for _, p := range s.providers {
-		s.loadHistory(ctx, p.ID())
-		raw, err := s.store.Setting(ctx, SnapshotKey(p.ID()))
+		id := p.ID()
+		if v, err := s.store.Setting(ctx, EnabledKey(id)); err == nil && isDisabledSetting(v) {
+			s.mu.Lock()
+			s.disabled[id] = true
+			s.mu.Unlock()
+			continue
+		}
+		s.loadHistory(ctx, id)
+		raw, err := s.store.Setting(ctx, SnapshotKey(id))
 		if err != nil || strings.TrimSpace(raw) == "" || len(raw) > maxSnapshotBytes {
 			continue
 		}
@@ -293,6 +310,9 @@ func (s *Service) Latest() []Snapshot {
 	defer s.mu.Unlock()
 	out := make([]Snapshot, 0, len(s.snaps))
 	for _, id := range s.order {
+		if s.disabled[id] {
+			continue
+		}
 		if snap, ok := s.snaps[id]; ok {
 			out = append(out, snap.Clone())
 		}
@@ -308,6 +328,9 @@ func (s *Service) Detected() []Snapshot {
 	defer s.mu.Unlock()
 	out := make([]Snapshot, 0, len(s.snaps))
 	for _, id := range s.order {
+		if s.disabled[id] {
+			continue
+		}
 		snap, ok := s.snaps[id]
 		if !ok {
 			continue
@@ -358,10 +381,17 @@ func (s *Service) AuthAccounts(ctx context.Context) []AuthAccount {
 	for id, v := range s.signedOut {
 		signedOut[id] = v
 	}
+	disabled := make(map[string]bool, len(s.disabled))
+	for id, off := range s.disabled {
+		disabled[id] = off
+	}
 	s.mu.Unlock()
 
 	var out []AuthAccount
 	for _, p := range s.providers {
+		if disabled[p.ID()] {
+			continue
+		}
 		ap, ok := p.(AuthProvider)
 		if !ok || !ap.CanSignIn(ctx) {
 			continue
@@ -481,6 +511,14 @@ func (s *Service) fetchOne(ctx context.Context, p Provider, force bool) {
 
 	s.mu.Lock()
 	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if s.disabled[id] {
+		st := s.status[id]
+		st.Detected = false
+		st.Reason = ReasonNone
+		st.NextAttempt = now.Add(s.intervalFor(id))
 		s.mu.Unlock()
 		return
 	}

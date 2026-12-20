@@ -471,6 +471,95 @@ func TestSortSnapshots(t *testing.T) {
 	}
 }
 
+func TestEnabledKey(t *testing.T) {
+	if got := EnabledKey("trae-cn"); got != "quota.plan.trae-cn.enabled" {
+		t.Fatalf("EnabledKey = %q", got)
+	}
+}
+
+func TestServiceDisabledProvider(t *testing.T) {
+	for _, value := range []string{"false", " FALSE ", "False"} {
+		t.Run(value, func(t *testing.T) {
+			now := time.Date(2026, 10, 19, 10, 0, 0, 0, time.UTC)
+			store := newFakeStore()
+			store.vals[EnabledKey("alpha")] = value
+			for _, id := range []string{"alpha", "beta"} {
+				raw, err := json.Marshal(Snapshot{
+					Provider:  id,
+					Source:    SourceAPI,
+					FetchedAt: now.Add(-time.Hour),
+					Windows:   []Window{{Name: "week", UsedPercent: 5}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				store.vals[SnapshotKey(id)] = string(raw)
+				store.vals[HistoryKey(id)] = `{"windows":{"Credits":[{"day":"2026-10-18T00:00:00Z","first":10,"last":9}]}}`
+			}
+			disabled := &fakeProvider{id: "alpha", detected: true}
+			enabled := &fakeProvider{id: "beta", detected: true}
+			disabledAuth := &fakeAuthProvider{fakeProvider: fakeProvider{id: "gamma", detected: true}, canSignIn: true, signedIn: true}
+			store.vals[EnabledKey("gamma")] = value
+
+			svc, err := NewService(Options{
+				Providers: []Provider{disabled, enabled, disabledAuth},
+				Store:     store,
+				Now:       func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.Close()
+
+			for _, id := range []string{"alpha", "gamma"} {
+				if _, ok := svc.Snapshot(id); ok {
+					t.Fatalf("disabled provider %q loaded cached snapshot", id)
+				}
+			}
+			if _, ok := svc.Snapshot("beta"); !ok {
+				t.Fatal("enabled provider did not load cached snapshot")
+			}
+
+			svc.Refresh(context.Background())
+			if calls, det := disabled.stats(); calls != 0 || det != 0 {
+				t.Fatalf("disabled provider touched: calls=%d det=%d", calls, det)
+			}
+			if calls, det := disabledAuth.stats(); calls != 0 || det != 0 {
+				t.Fatalf("disabled auth provider touched: calls=%d det=%d", calls, det)
+			}
+			if calls, det := enabled.stats(); calls != 1 || det != 1 {
+				t.Fatalf("enabled provider: calls=%d det=%d", calls, det)
+			}
+
+			for _, snap := range svc.Latest() {
+				if snap.Provider == "alpha" || snap.Provider == "gamma" {
+					t.Fatalf("Latest includes disabled provider: %+v", snap)
+				}
+			}
+			det := svc.Detected()
+			if len(det) != 1 || det[0].Provider != "beta" {
+				t.Fatalf("Detected = %+v", det)
+			}
+			for _, st := range svc.Statuses() {
+				if st.Provider != "alpha" {
+					continue
+				}
+				if st.Detected || st.Reason != ReasonNone {
+					t.Fatalf("disabled status = %+v", st)
+				}
+				if !st.NextAttempt.Equal(now.Add(DefaultInterval)) {
+					t.Fatalf("disabled NextAttempt = %v", st.NextAttempt)
+				}
+			}
+			for _, acct := range svc.AuthAccounts(context.Background()) {
+				if acct.Provider == "gamma" {
+					t.Fatalf("AuthAccounts includes disabled provider: %+v", acct)
+				}
+			}
+		})
+	}
+}
+
 func TestErrorSanitized(t *testing.T) {
 	err := &Error{Reason: ReasonUnauthorized, StatusCode: 401, cause: errors.New("secret token abc")}
 	if strings.Contains(err.Error(), "secret") {

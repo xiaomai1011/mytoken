@@ -14,6 +14,8 @@ package antigravity
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,9 +23,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -68,11 +72,26 @@ type Options struct {
 	Binary string
 	// AgyDir overrides the agy CLI data directory used by Detect.
 	AgyDir string
+	// ID overrides the provider id; defaults to ProviderID. It must be a
+	// lowercase plan id (letters, digits and dashes).
+	ID string
+	// Label is an instance label such as "T3", shown beside the account.
+	Label string
+	// ProfileHome is an isolated account home used for the child process
+	// environment and the default AgyDir. Home still locates the binary.
+	ProfileHome string
 	// Now is the clock; defaults to time.Now.
 	Now func() time.Time
 	// Getenv and Home default to the process environment.
 	Getenv func(string) string
 	Home   string
+	// GOOS and GOARCH override the platform used for managed binary lookup;
+	// they default to runtime.GOOS and runtime.GOARCH.
+	GOOS   string
+	GOARCH string
+	// ProbeAccount asks the CLI for the signed-in email after a successful
+	// Fetch or Login. It is enabled automatically when Command is nil.
+	ProbeAccount bool
 	// LookPath locates a binary; defaults to exec.LookPath.
 	LookPath func(string) (string, error)
 	// Command runs the binary; defaults to exec.CommandContext.
@@ -92,9 +111,12 @@ type Options struct {
 
 // Provider reports Antigravity's Gemini quota through the agy CLI.
 type Provider struct {
+	id                 string
+	label              string
 	binary             string
 	agyDir             string
 	now                func() time.Time
+	getenv             func(string) string
 	lookPath           func(string) (string, error)
 	command            CommandFunc
 	interactiveCommand CommandFunc
@@ -102,9 +124,15 @@ type Provider struct {
 	preflightEndpoint  string
 	preflightTimeout   time.Duration
 	preflightEnabled   bool
+	probeAccount       bool
 	home               string
+	profileHome        string
+	goos               string
+	goarch             string
 	loginInProgress    atomic.Bool
 	signedOut          atomic.Bool
+	accountMu          sync.RWMutex
+	account            string
 }
 
 // New returns the Antigravity provider.
@@ -121,25 +149,34 @@ func New(opts Options) *Provider {
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
+	profileHome := strings.TrimSpace(opts.ProfileHome)
 	binary := strings.TrimSpace(opts.Binary)
 	if binary == "" {
 		binary = "agy"
 	}
 	agyDir := opts.AgyDir
 	if agyDir == "" {
-		agyDir = defaultAgyDir(home, getenv)
+		if profileHome != "" {
+			agyDir = filepath.Join(profileHome, ".gemini", "antigravity-cli")
+		} else {
+			agyDir = defaultAgyDir(home, getenv)
+		}
+	}
+	id := strings.ToLower(strings.TrimSpace(opts.ID))
+	if id == "" {
+		id = ProviderID
+	}
+	goos := strings.TrimSpace(opts.GOOS)
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	goarch := strings.TrimSpace(opts.GOARCH)
+	if goarch == "" {
+		goarch = runtime.GOARCH
 	}
 	lookPath := opts.LookPath
 	if lookPath == nil {
 		lookPath = exec.LookPath
-	}
-	command := opts.Command
-	if command == nil {
-		command = runCommand
-	}
-	interactive := opts.InteractiveCommand
-	if interactive == nil {
-		interactive = runInteractiveCommand
 	}
 	endpoint := strings.TrimSpace(opts.PreflightEndpoint)
 	if endpoint == "" {
@@ -152,23 +189,39 @@ func New(opts Options) *Provider {
 	// Offline unit tests inject only Command; production and tests that inject
 	// a transport or an endpoint run the real reachability check.
 	preflightEnabled := opts.Command == nil || opts.Transport != nil || strings.TrimSpace(opts.PreflightEndpoint) != ""
-	return &Provider{
-		binary:             binary,
-		agyDir:             agyDir,
-		now:                now,
-		lookPath:           lookPath,
-		command:            command,
-		interactiveCommand: interactive,
-		transport:          opts.Transport,
-		preflightEndpoint:  endpoint,
-		preflightTimeout:   timeout,
-		preflightEnabled:   preflightEnabled,
-		home:               home,
+	p := &Provider{
+		id:                id,
+		label:             strings.TrimSpace(opts.Label),
+		binary:            binary,
+		agyDir:            agyDir,
+		now:               now,
+		getenv:            getenv,
+		lookPath:          lookPath,
+		transport:         opts.Transport,
+		preflightEndpoint: endpoint,
+		preflightTimeout:  timeout,
+		preflightEnabled:  preflightEnabled,
+		probeAccount:      opts.Command == nil || opts.ProbeAccount,
+		home:              home,
+		profileHome:       profileHome,
+		goos:              goos,
+		goarch:            goarch,
 	}
+	if opts.Command == nil {
+		p.command = p.runHeadless
+	} else {
+		p.command = opts.Command
+	}
+	if opts.InteractiveCommand == nil {
+		p.interactiveCommand = p.runInteractive
+	} else {
+		p.interactiveCommand = opts.InteractiveCommand
+	}
+	return p
 }
 
 // ID implements plan.Provider.
-func (p *Provider) ID() string { return ProviderID }
+func (p *Provider) ID() string { return p.id }
 
 // DisplayName implements plan.Provider.
 func (p *Provider) DisplayName() string { return "Antigravity" }
@@ -216,7 +269,53 @@ func (p *Provider) Fetch(ctx context.Context) (plan.Snapshot, error) {
 		return plan.Snapshot{}, err
 	}
 	p.signedOut.Store(false)
+	if p.probeAccount {
+		p.probeLoginStatus(ctx, binary)
+	}
+	snap.Account = p.AccountLabel()
 	return snap, nil
+}
+
+// probeLoginStatus asks the CLI for the signed-in account. It is best-effort:
+// a failure keeps the previous account label and never fails the quota read.
+func (p *Provider) probeLoginStatus(ctx context.Context, binary string) {
+	actx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stdout, _, err := p.command(actx, binary, "login", "--status")
+	if err != nil && len(strings.TrimSpace(string(stdout))) == 0 {
+		return
+	}
+	if email := parseLoginStatus(stdout); email != "" {
+		p.setAccount(email)
+	}
+}
+
+// parseLoginStatus extracts the email from `agy login --status`, whose output
+// reads "Signed in as user@example.com (Google OAuth).".
+func parseLoginStatus(raw []byte) string {
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(strings.TrimRight(line, "\r"))
+		lower := strings.ToLower(line)
+		idx := strings.Index(lower, "signed in as ")
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(line[idx+len("signed in as "):])
+		if i := strings.IndexByte(rest, '('); i >= 0 {
+			rest = rest[:i]
+		}
+		rest = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(rest), "."))
+		if rest != "" {
+			return rest
+		}
+	}
+	return ""
+}
+
+func (p *Provider) setAccount(email string) {
+	p.accountMu.Lock()
+	p.account = strings.TrimSpace(email)
+	p.accountMu.Unlock()
 }
 
 // preflight proves Google is reachable before the CLI runs. Without a proxy or
@@ -262,7 +361,21 @@ func (p *Provider) CanSignIn(context.Context) bool {
 func (p *Provider) SignedIn(ctx context.Context) bool { return p.Detect(ctx) }
 
 // AccountLabel implements plan.AuthProvider.
-func (p *Provider) AccountLabel() string { return "" }
+func (p *Provider) AccountLabel() string {
+	p.accountMu.RLock()
+	email := p.account
+	p.accountMu.RUnlock()
+	email = strings.TrimSpace(email)
+	label := strings.TrimSpace(p.label)
+	switch {
+	case label != "" && email != "":
+		return label + " · " + email
+	case email != "":
+		return email
+	default:
+		return label
+	}
+}
 
 // Login runs the CLI interactively once so its own sign-in flow can open a
 // browser and persist the session. Background polling never does this.
@@ -296,6 +409,9 @@ func (p *Provider) Login(ctx context.Context) error {
 		return err
 	}
 	p.signedOut.Store(false)
+	if p.probeAccount {
+		p.probeLoginStatus(ctx, binary)
+	}
 	return nil
 }
 
@@ -313,47 +429,99 @@ func (p *Provider) Logout(ctx context.Context) error {
 		return classifyCommandError(stderr)
 	}
 	p.signedOut.Store(true)
+	p.setAccount("")
 	return nil
 }
 
-// headlessEnv builds the environment for background CLI runs: the system
-// proxy is forwarded, and every signal that could open a browser is disabled
-// so a missing login is reported instead of popping a window.
-func headlessEnv() []string {
-	overrides := append(sysproxy.EnvFor(DefaultPreflightEndpoint),
-		"NO_BROWSER=1", "BROWSER=false", "SSH_CONNECTION=1", "CI=1", "TERM=dumb")
-	return sysproxy.MergeEnv(os.Environ(), overrides)
-}
-
-// interactiveEnv builds the environment for a user-initiated login: the system
-// proxy is forwarded, while browser launch remains allowed.
-func interactiveEnv() []string {
-	return sysproxy.MergeEnv(os.Environ(), sysproxy.EnvFor(DefaultPreflightEndpoint))
-}
-
-// runCommand executes one bounded headless CLI command.
-func runCommand(ctx context.Context, binary string, args ...string) ([]byte, []byte, error) {
-	cmd := exec.CommandContext(ctx, binary, args...)
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Env = headlessEnv()
-	cmd.Stdin = strings.NewReader("")
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	out := []byte(stdout.String())
-	if len(out) > maxOutputBytes {
-		return nil, nil, fmt.Errorf("antigravity: output exceeds %d bytes", maxOutputBytes)
+// envWithoutAntigravity drops inherited ANTIGRAVITY_* variables so a process
+// started from an Antigravity or Lody session cannot steer the CLI to another
+// account.
+func envWithoutAntigravity(base []string) []string {
+	out := make([]string, 0, len(base))
+	for _, entry := range base {
+		key := entry
+		if i := strings.IndexByte(entry, '='); i >= 0 {
+			key = entry[:i]
+		}
+		if strings.HasPrefix(strings.ToUpper(key), "ANTIGRAVITY_") {
+			continue
+		}
+		out = append(out, entry)
 	}
-	return out, []byte(stderr.String()), err
+	return out
 }
 
-// runInteractiveCommand executes the CLI for a user-initiated login, where the
+func profileEnvOverrides(profileHome string) []string {
+	profileHome = strings.TrimSpace(profileHome)
+	if profileHome == "" {
+		return nil
+	}
+	return []string{
+		"HOME=" + profileHome,
+		"USERPROFILE=" + profileHome,
+		"GEMINI_CLI_HOME=" + filepath.Join(profileHome, ".gemini"),
+	}
+}
+
+// headlessEnvFor builds the environment for background CLI runs: the system
+// proxy is forwarded, every signal that could open a browser is disabled so a
+// missing login is reported instead of popping a window, and profileHome
+// isolates the account when set.
+//
+// Auto-update is disabled so the CLI's background updater subprocesses cannot
+// spawn console windows while MyToken polls in the background. The CLI only
+// honors the literal value "true" for AGY_CLI_DISABLE_AUTO_UPDATE.
+//
+// SSH_CONNECTION is deliberately not set: on Windows the CLI treats it as an
+// SSH session and skips the system credential store (Windows Credential
+// Manager), falling back to an interactive login prompt that hangs until the
+// command times out.
+func headlessEnvFor(profileHome string) []string {
+	overrides := append(sysproxy.EnvFor(DefaultPreflightEndpoint),
+		"NO_BROWSER=1", "BROWSER=false", "CI=1", "TERM=dumb", "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+	overrides = append(overrides, profileEnvOverrides(profileHome)...)
+	return sysproxy.MergeEnv(envWithoutAntigravity(os.Environ()), overrides)
+}
+
+// headlessEnv builds the environment for background CLI runs without an
+// isolated profile.
+func headlessEnv() []string { return headlessEnvFor("") }
+
+// interactiveEnvFor builds the environment for a user-initiated login: the
+// system proxy is forwarded, while browser launch remains allowed, and
+// profileHome isolates the account when set.
+func interactiveEnvFor(profileHome string) []string {
+	overrides := append([]string(nil), sysproxy.EnvFor(DefaultPreflightEndpoint)...)
+	overrides = append(overrides, profileEnvOverrides(profileHome)...)
+	return sysproxy.MergeEnv(envWithoutAntigravity(os.Environ()), overrides)
+}
+
+// interactiveEnv builds the environment for a user-initiated login without an
+// isolated profile.
+func interactiveEnv() []string { return interactiveEnvFor("") }
+
+func (p *Provider) headlessEnv() []string    { return headlessEnvFor(p.profileHome) }
+func (p *Provider) interactiveEnv() []string { return interactiveEnvFor(p.profileHome) }
+
+// runHeadless executes one bounded headless CLI command.
+func (p *Provider) runHeadless(ctx context.Context, binary string, args ...string) ([]byte, []byte, error) {
+	return runCLI(ctx, binary, p.headlessEnv(), true, args...)
+}
+
+// runInteractive executes the CLI for a user-initiated login, where the
 // browser may open.
-func runInteractiveCommand(ctx context.Context, binary string, args ...string) ([]byte, []byte, error) {
+func (p *Provider) runInteractive(ctx context.Context, binary string, args ...string) ([]byte, []byte, error) {
+	return runCLI(ctx, binary, p.interactiveEnv(), false, args...)
+}
+
+func runCLI(ctx context.Context, binary string, env []string, headless bool, args ...string) ([]byte, []byte, error) {
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.WaitDelay = 2 * time.Second
-	cmd.Env = interactiveEnv()
+	cmd.Env = env
+	if headless {
+		cmd.Stdin = strings.NewReader("")
+		hideConsoleWindow(cmd)
+	}
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -400,7 +568,271 @@ func (p *Provider) binaryDirs() []string {
 		"/usr/local/bin",
 		"/opt/homebrew/bin",
 	}
+	plat, arch, ok := managedPlatform(p.goos, p.goarch)
+	if !ok {
+		return dirs
+	}
+	platform := plat + "-" + arch
+	lodyBase := filepath.Join(p.home, ".lody", "agent-binaries", "antigravity")
+	for _, ver := range lodyVersionDirs(lodyBase) {
+		dirs = append(dirs, filepath.Join(lodyBase, ver, platform))
+	}
+	t3Home := strings.TrimSpace(p.getenv("T3CODE_HOME"))
+	if t3Home == "" {
+		t3Home = filepath.Join(p.home, ".t3")
+	}
+	t3Base := filepath.Join(t3Home, "tools", "antigravity-acp", platform)
+	for _, ver := range t3VersionDirs(t3Base) {
+		dirs = append(dirs, filepath.Join(t3Base, "versions", ver))
+	}
 	return dirs
+}
+
+// managedPlatform maps Go's OS/arch names to the directory names the managed
+// agy installers use.
+func managedPlatform(goos, goarch string) (string, string, bool) {
+	var plat string
+	switch strings.ToLower(goos) {
+	case "darwin":
+		plat = "darwin"
+	case "windows":
+		plat = "win32"
+	case "linux":
+		plat = "linux"
+	default:
+		return "", "", false
+	}
+	var arch string
+	switch strings.ToLower(goarch) {
+	case "amd64":
+		arch = "x64"
+	case "arm64":
+		arch = "arm64"
+	default:
+		return "", "", false
+	}
+	return plat, arch, true
+}
+
+// t3VersionDirs returns the managed T3 Code release directories, preferring
+// active.json's releaseId and falling back to the newest version directory.
+func t3VersionDirs(base string) []string {
+	versions := filepath.Join(base, "versions")
+	raw, err := os.ReadFile(filepath.Join(base, "active.json"))
+	if err == nil {
+		var active struct {
+			ReleaseID string `json:"releaseId"`
+		}
+		if json.Unmarshal(raw, &active) == nil {
+			release := strings.TrimSpace(active.ReleaseID)
+			if release != "" && release != "." && release != ".." && !strings.ContainsAny(release, `/\`) {
+				if info, statErr := os.Stat(filepath.Join(versions, release)); statErr == nil && info.IsDir() {
+					return []string{release}
+				}
+			}
+		}
+	}
+	entries, err := os.ReadDir(versions)
+	if err != nil {
+		return nil
+	}
+	type candidate struct {
+		name    string
+		modTime time.Time
+	}
+	var found []candidate
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		info, infoErr := entry.Info()
+		var mod time.Time
+		if infoErr == nil {
+			mod = info.ModTime()
+		}
+		found = append(found, candidate{name: entry.Name(), modTime: mod})
+	}
+	sort.SliceStable(found, func(i, j int) bool {
+		if cmp := compareVersion(found[i].name, found[j].name); cmp != 0 {
+			return cmp > 0
+		}
+		return found[i].modTime.After(found[j].modTime)
+	})
+	out := make([]string, len(found))
+	for i, c := range found {
+		out[i] = c.name
+	}
+	return out
+}
+
+// lodyVersionDirs returns the Lody managed agy versions, newest first.
+func lodyVersionDirs(base string) []string {
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.SliceStable(names, func(i, j int) bool {
+		return compareVersion(names[i], names[j]) > 0
+	})
+	return names
+}
+
+// compareVersion compares dotted numeric version names; non-numeric segments
+// fall back to string comparison. It returns -1, 0 or 1.
+func compareVersion(a, b string) int {
+	as := strings.Split(a, ".")
+	bs := strings.Split(b, ".")
+	n := len(as)
+	if len(bs) > n {
+		n = len(bs)
+	}
+	for i := 0; i < n; i++ {
+		var av, bv string
+		if i < len(as) {
+			av = as[i]
+		}
+		if i < len(bs) {
+			bv = bs[i]
+		}
+		an, aerr := strconv.Atoi(av)
+		bn, berr := strconv.Atoi(bv)
+		switch {
+		case aerr == nil && berr == nil:
+			if an != bn {
+				if an < bn {
+					return -1
+				}
+				return 1
+			}
+		case av != bv:
+			if av < bv {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// Discover returns the single default Antigravity provider plus any extra
+// account homes explicitly listed in MYTOKEN_ANTIGRAVITY_HOMES. It only
+// inspects local directories and never runs the CLI.
+func Discover(opts Options) []*Provider {
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	home := opts.Home
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	goos := strings.TrimSpace(opts.GOOS)
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+
+	defaultOpts := opts
+	defaultOpts.ID = ProviderID
+	defaultOpts.Home = home
+	defaultOpts.Getenv = getenv
+	defaultP := New(defaultOpts)
+	out := []*Provider{defaultP}
+
+	seen := map[string]bool{normalizeDirKey(defaultP.agyDir, goos): true}
+	add := func(p *Provider) {
+		key := normalizeDirKey(p.agyDir, goos)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, p)
+	}
+
+	// Custom account homes from the environment.
+	rawHomes := getenv("MYTOKEN_ANTIGRAVITY_HOMES")
+	if strings.TrimSpace(rawHomes) != "" {
+		for _, entry := range filepath.SplitList(rawHomes) {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			clean := filepath.Clean(entry)
+			var agyDir, profileHome string
+			if filepath.Base(clean) == "antigravity-cli" {
+				agyDir = clean
+				profileHome = filepath.Dir(filepath.Dir(clean))
+			} else {
+				profileHome = clean
+				agyDir = filepath.Join(clean, ".gemini", "antigravity-cli")
+			}
+			key := absOrClean(agyDir)
+			homeOpts := opts
+			homeOpts.Home = home
+			homeOpts.Getenv = getenv
+			homeOpts.ID = "antigravity-" + shortHash(key, 8)
+			homeOpts.Label = profileLabel(profileHome, agyDir)
+			homeOpts.ProfileHome = profileHome
+			homeOpts.AgyDir = agyDir
+			add(New(homeOpts))
+		}
+	}
+	return out
+}
+
+func normalizeDirKey(path, goos string) string {
+	clean := filepath.Clean(path)
+	if strings.EqualFold(goos, "windows") {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func absOrClean(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(path)
+}
+
+func profileLabel(profileHome, agyDir string) string {
+	candidates := []string{filepath.Base(profileHome), filepath.Base(agyDir)}
+	for _, c := range candidates {
+		if c != "" && c != "." && c != string(filepath.Separator) && c != ".gemini" && c != "antigravity-cli" {
+			return c
+		}
+	}
+	// Walk up from the profile home when its basename is not a useful label.
+	dir := profileHome
+	for i := 0; i < 4; i++ {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+		base := filepath.Base(dir)
+		if base != "" && base != "." && base != string(filepath.Separator) && base != ".gemini" && base != "antigravity-cli" {
+			return base
+		}
+	}
+	return filepath.Base(agyDir)
+}
+
+func shortHash(value string, n int) string {
+	sum := sha1.Sum([]byte(value))
+	encoded := hex.EncodeToString(sum[:])
+	if n <= 0 {
+		return ""
+	}
+	if n > len(encoded) {
+		n = len(encoded)
+	}
+	return encoded[:n]
 }
 
 // classifyCommandError maps a failed CLI run to a sanitized quota reason. The
@@ -615,7 +1047,7 @@ func (p *Provider) snapshot(reply *summaryReply) (plan.Snapshot, error) {
 		return windowRank(windows[i].Name) < windowRank(windows[j].Name)
 	})
 	return plan.Snapshot{
-		Provider:  ProviderID,
+		Provider:  p.id,
 		Plan:      "Gemini",
 		Windows:   windows,
 		FetchedAt: p.now().UTC(),

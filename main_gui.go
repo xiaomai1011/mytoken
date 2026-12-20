@@ -71,6 +71,9 @@ func quotas(s *plan.Service) []gui.Quota {
 			q.Account = ac.Account
 			q.CanLogout = ac.SignedIn
 		}
+		if q.Account == "" && snap.Account != "" {
+			q.Account = snap.Account
+		}
 		delete(signIn, snap.Provider)
 		for _, w := range snap.Windows {
 			if !w.Valid() {
@@ -139,6 +142,9 @@ func (q quotaAuth) Logout(ctx context.Context, id string) error {
 }
 
 func quotaName(id string) string {
+	if id == "antigravity" || strings.HasPrefix(id, "antigravity-") {
+		return "Antigravity"
+	}
 	switch id {
 	case "codex":
 		return "Codex"
@@ -146,8 +152,6 @@ func quotaName(id string) string {
 		return "Claude"
 	case "cursor":
 		return "Cursor"
-	case "antigravity":
-		return "Antigravity"
 	case "copilot":
 		return "GitHub Copilot"
 	case "glm":

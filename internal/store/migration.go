@@ -235,8 +235,9 @@ func (s *Store) migrate() error {
 // pruneStalePlanQuotas deletes cached plan snapshots that cannot have come from
 // a provider's server: a quota.plan.<id> row whose stored source is not "api",
 // or whose value does not decode as a snapshot at all. The plan service keeps
-// its history under quota.plan.<id>.history, which has no source field, so
-// those rows are left alone.
+// its history under quota.plan.<id>.history and its per-provider toggle under
+// quota.plan.<id>.enabled; neither value is a snapshot JSON, so both suffixes
+// are left alone.
 func pruneStalePlanQuotas(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT key, value FROM settings WHERE key LIKE 'quota.plan.%'`)
 	if err != nil {
@@ -249,7 +250,7 @@ func pruneStalePlanQuotas(ctx context.Context, tx *sql.Tx) error {
 			rows.Close()
 			return err
 		}
-		if strings.HasSuffix(key, ".history") {
+		if strings.HasSuffix(key, ".history") || strings.HasSuffix(key, ".enabled") {
 			continue
 		}
 		var snap struct {

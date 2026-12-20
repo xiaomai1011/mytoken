@@ -23,12 +23,16 @@ import (
 
 // All returns the supported providers in display order.
 func All() []plan.Provider {
-	return []plan.Provider{
+	list := []plan.Provider{
 		codex.New(codex.Options{}),
 		claudequota.New(claudequota.Options{}),
 		cursor.New(cursor.Options{}),
 		copilot.New(copilot.Options{}),
-		antigravity.New(antigravity.Options{}),
+	}
+	for _, p := range antigravity.Discover(antigravity.Options{}) {
+		list = append(list, p)
+	}
+	list = append(list,
 		glm.New(glm.Options{}),
 		deepseek.New(deepseek.Options{}),
 		trae.New(trae.Options{}),
@@ -37,5 +41,6 @@ func All() []plan.Provider {
 		workbuddy.NewAI(workbuddy.Options{}),
 		qoder.New(qoder.Options{}),
 		zcode.New(zcode.Options{}),
-	}
+	)
+	return list
 }

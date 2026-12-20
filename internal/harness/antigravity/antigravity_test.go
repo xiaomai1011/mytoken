@@ -3,6 +3,7 @@ package antigravity
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -288,5 +289,202 @@ func TestAppendedGenerationIsIncremental(t *testing.T) {
 	}
 	if len(second.Sessions) != 1 || !second.Sessions[0].StartedAt.Equal(time.Date(2025, 3, 19, 16, 5, 0, 0, time.UTC)) {
 		t.Fatalf("incremental sessions = %+v", second.Sessions)
+	}
+}
+
+func usageRow(id string, input, total, response uint64, at string) []byte {
+	return generationRow(chatModel(
+		modelUsage(input, total, 0, 0, 0, response, id), isoTime(at), "Gemini 3 Pro", "", ""), nil)
+}
+
+// A 0-indexed cascade must read idx = 0 on the first parse, keep its cursor
+// unchanged on a re-parse and read only appended rows afterwards.
+func TestZeroIndexedCascadeReadsAndAdvances(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cascade-zero.db")
+	if err := withCascade(path, func(db *sql.DB) error {
+		if err := createSchema(db); err != nil {
+			return err
+		}
+		return insertGeneration(db, 0, usageRow("gen-0", 100, 20, 20, "2025-03-19T16:00:00Z"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewWithRoots(dir)
+	src := harness.Source{Path: path, Kind: kindSQLite}
+	first, err := p.Parse(context.Background(), src, harness.Cursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Events) != 1 || first.Events[0].DedupKey != "antigravity:cascade-zero:gen-0" {
+		t.Fatalf("first parse emitted %+v", first.Events)
+	}
+	if len(first.Sessions) != 1 {
+		t.Fatalf("first parse emitted %d sessions, want 1", len(first.Sessions))
+	}
+	if first.Next.Extra != `{"i":0}` {
+		t.Fatalf("first cursor extra = %q, want %q", first.Next.Extra, `{"i":0}`)
+	}
+
+	unchanged, err := p.Parse(context.Background(), src, first.Next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unchanged.Events) != 0 || len(unchanged.Sessions) != 0 {
+		t.Fatalf("re-parse emitted %d events / %d sessions", len(unchanged.Events), len(unchanged.Sessions))
+	}
+	if !reflect.DeepEqual(unchanged.Next, first.Next) {
+		t.Fatalf("cursor moved on an unchanged source: was %+v, got %+v", first.Next, unchanged.Next)
+	}
+
+	if err := withCascade(path, func(db *sql.DB) error {
+		return insertGeneration(db, 1, usageRow("gen-1", 300, 40, 40, "2025-03-19T16:05:00Z"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := p.Parse(context.Background(), src, first.Next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Events) != 1 || second.Events[0].DedupKey != "antigravity:cascade-zero:gen-1" {
+		t.Fatalf("incremental parse emitted %+v", second.Events)
+	}
+	if second.Next.Extra != `{"i":1}` {
+		t.Fatalf("incremental cursor extra = %q, want %q", second.Next.Extra, `{"i":1}`)
+	}
+}
+
+// A 0-indexed multi-round cascade reads 0 and 1, then only 2 when appended.
+func TestZeroIndexedMultiRoundIncremental(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cascade-multi.db")
+	if err := withCascade(path, func(db *sql.DB) error {
+		if err := createSchema(db); err != nil {
+			return err
+		}
+		if err := insertGeneration(db, 0, usageRow("gen-0", 100, 20, 20, "2025-03-19T16:00:00Z")); err != nil {
+			return err
+		}
+		return insertGeneration(db, 1, usageRow("gen-1", 200, 30, 30, "2025-03-19T16:01:00Z"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewWithRoots(dir)
+	src := harness.Source{Path: path, Kind: kindSQLite}
+	first, err := p.Parse(context.Background(), src, harness.Cursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Events) != 2 {
+		t.Fatalf("first parse emitted %d events, want 2", len(first.Events))
+	}
+	if first.Next.Extra != `{"i":1}` {
+		t.Fatalf("first cursor extra = %q, want %q", first.Next.Extra, `{"i":1}`)
+	}
+
+	if err := withCascade(path, func(db *sql.DB) error {
+		return insertGeneration(db, 2, usageRow("gen-2", 400, 50, 50, "2025-03-19T16:02:00Z"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := p.Parse(context.Background(), src, first.Next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Events) != 1 || second.Events[0].DedupKey != "antigravity:cascade-multi:gen-2" {
+		t.Fatalf("incremental parse emitted %+v", second.Events)
+	}
+	if second.Next.Extra != `{"i":2}` {
+		t.Fatalf("incremental cursor extra = %q, want %q", second.Next.Extra, `{"i":2}`)
+	}
+}
+
+// A usage-less idx = 0 row must not hide a later row that did spend.
+func TestZeroIndexedWithoutUsageAdvancesPastIt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cascade-skip.db")
+	if err := withCascade(path, func(db *sql.DB) error {
+		if err := createSchema(db); err != nil {
+			return err
+		}
+		if err := insertGeneration(db, 0, generationRow(chatModel(nil, nil, "", "", ""), nil)); err != nil {
+			return err
+		}
+		return insertGeneration(db, 1, usageRow("gen-1", 100, 20, 20, "2025-03-19T16:00:00Z"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewWithRoots(dir)
+	batch, err := p.Parse(context.Background(), harness.Source{Path: path, Kind: kindSQLite}, harness.Cursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Events) != 1 || batch.Events[0].DedupKey != "antigravity:cascade-skip:gen-1" {
+		t.Fatalf("parse emitted %+v", batch.Events)
+	}
+	if batch.Next.Extra != `{"i":1}` {
+		t.Fatalf("cursor extra = %q, want %q", batch.Next.Extra, `{"i":1}`)
+	}
+}
+
+// An all-empty 0-indexed cascade stays quiet and records no watermark.
+func TestZeroIndexedEmptyCascadeStaysQuiet(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cascade-empty-zero.db")
+	if err := withCascade(path, func(db *sql.DB) error {
+		if err := createSchema(db); err != nil {
+			return err
+		}
+		if err := insertGeneration(db, 0, generationRow(chatModel(nil, nil, "Gemini 3 Pro", "", ""), nil)); err != nil {
+			return err
+		}
+		return insertGeneration(db, 1, generationRow(chatModel(modelUsage(0, 0, 0, 0, 0, 0, "gen-zero"), nil, "", "", ""), nil))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewWithRoots(dir)
+	batch, err := p.Parse(context.Background(), harness.Source{Path: path, Kind: kindSQLite}, harness.Cursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Events) != 0 || len(batch.Sessions) != 0 {
+		t.Fatalf("empty cascade emitted %d events / %d sessions", len(batch.Events), len(batch.Sessions))
+	}
+	if batch.Next.Extra != "" {
+		t.Fatalf("cursor extra = %q, want empty", batch.Next.Extra)
+	}
+}
+
+func TestParserVersionAndSourceSessions(t *testing.T) {
+	p := NewWithRoots()
+	if got := p.ParserVersion(); got != 2 {
+		t.Fatalf("ParserVersion = %d, want 2", got)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cascade-a.db")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := p.SourceSessions(context.Background(), harness.Source{Path: path, Kind: kindSQLite})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"cascade-a"}; !reflect.DeepEqual(ids, want) {
+		t.Fatalf("SourceSessions = %v, want %v", ids, want)
+	}
+
+	_, err = p.SourceSessions(context.Background(), harness.Source{Path: filepath.Join(dir, "missing.db"), Kind: kindSQLite})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("SourceSessions missing error = %v, want os.ErrNotExist", err)
+	}
+
+	ids, err = p.SourceSessions(context.Background(), harness.Source{Path: path, Kind: "jsonl"})
+	if err != nil || ids != nil {
+		t.Fatalf("SourceSessions non-sqlite = %v, %v; want nil, nil", ids, err)
 	}
 }
